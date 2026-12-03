@@ -29,8 +29,8 @@ jobs:
       pull-requests: write
       issues: write
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
 
@@ -40,14 +40,22 @@ jobs:
       # failures" counter unpersisted. Each run saves a fresh entry
       # (monitor-state-<run_id>) and restores the newest prior one. Daily
       # cadence keeps the entry inside the 7-day cache eviction window; an
-      # evicted/missing cache just restarts the counters at 0 (fail-safe: no
-      # false revocation proposal).
+      # evicted/missing cache resets the counters to empty (below): the file
+      # committed on main holds stale pre-2026-11-09 counters and must never be
+      # used as state, or a stale high counter could re-propose a revocation.
       - name: Restore counter state
-        uses: actions/cache/restore@v4
+        id: state
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .github/state/monitor.json
-          key: monitor-state-${{ github.run_id }}
+          key: monitor-state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: monitor-state-
+
+      - name: Reset counters on cache miss
+        if: steps.state.outputs.cache-matched-key == ''
+        run: |
+          mkdir -p .github/state
+          echo '{}' > .github/state/monitor.json
 
       - name: Run monitor
         id: monitor
@@ -55,10 +63,10 @@ jobs:
 
       - name: Save counter state
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .github/state/monitor.json
-          key: monitor-state-${{ github.run_id }}
+          key: monitor-state-${{ github.run_id }}-${{ github.run_attempt }}
 
       # The counter keeps climbing past the threshold, so every day after the
       # first proposal re-proposed the same revocation on a new date-stamped
