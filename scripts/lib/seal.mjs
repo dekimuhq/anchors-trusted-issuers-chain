@@ -48,6 +48,10 @@ export function keygen() {
 export const recipientOf = (privRaw) => rawPub(crypto.createPublicKey(xPriv(privRaw)));
 
 export function seal(seed, recipientRaw) {
+  // X25519 ignores bit 255 but the HKDF salt does not, so such a recipient could never open it.
+  if (!Buffer.isBuffer(recipientRaw) || recipientRaw.length !== 32 || recipientRaw[31] & 0x80) {
+    throw new Error("recipient is not a canonical X25519 public key");
+  }
   const pub = ed25519PublicKey(seed);
   const eph = crypto.generateKeyPairSync("x25519");
   const epk = rawPub(eph.publicKey);

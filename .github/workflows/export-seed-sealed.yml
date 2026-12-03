@@ -30,7 +30,19 @@ jobs:
     environment: signing
     permissions:
       contents: read
+      actions: read
     steps:
+      - name: One-shot guard (refuse if this workflow ever succeeded)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          n=$(gh api "repos/${REPO}/actions/workflows/export-seed-sealed.yml/runs?status=success&per_page=1" --jq .total_count)
+          if [ "$n" != "0" ]; then
+            echo "::error::export-seed-sealed already succeeded ${n} time(s); it is one-shot. Delete this workflow."
+            exit 1
+          fi
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false

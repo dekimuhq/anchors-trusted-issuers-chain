@@ -36,7 +36,13 @@ const head = JSON.parse(readFileSync(process.env.HEAD_FILE ?? path.join(here, ".
 const pub = ed25519PublicKey(seed);
 if (pub !== head.publisher_key) fail(`seed public key ${pub} is not head.json publisher_key ${head.publisher_key}`);
 
-const sealed = seal(seed, recipient);
+let sealed;
+try {
+  sealed = seal(seed, recipient);
+} catch (e) {
+  seed.fill(0);
+  fail(e.message);
+}
 seed.fill(0);
 writeFileSync(process.env.OUT ?? "sealed-seed.json", JSON.stringify(sealed, null, 2) + "\n", { mode: 0o600 });
 console.log(`sealed the seed for ${pub} to recipient ${(process.env.RECIPIENT ?? "").trim()}`);
