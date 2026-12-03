@@ -27,28 +27,46 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      issues: write
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
+
+      # Counter state lives in the Actions cache, NOT in main: the protect-main
+      # ruleset (PR-only) rejects `git push origin main`, which made this lane
+      # red 23/23 from 2026-11-09 (audit F-1) and left the "3 consecutive
+      # failures" counter unpersisted. Each run saves a fresh entry
+      # (monitor-state-<run_id>) and restores the newest prior one. Daily
+      # cadence keeps the entry inside the 7-day cache eviction window; an
+      # evicted/missing cache resets the counters to empty (below): the file
+      # committed on main holds stale pre-2026-11-09 counters and must never be
+      # used as state, or a stale high counter could re-propose a revocation.
+      - name: Restore counter state
+        id: state
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .github/state/monitor.json
+          key: monitor-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: monitor-state-
+
+      - name: Reset counters on cache miss
+        if: steps.state.outputs.cache-matched-key == ''
+        run: |
+          mkdir -p .github/state
+          echo '{}' > .github/state/monitor.json
 
       - name: Run monitor
         id: monitor
         run: node scripts/monitor.mjs
 
-      - name: Commit refreshed counters
-        if: steps.monitor.outputs.proposed != 'true'
-        run: |
-          if git diff --quiet .github/state/monitor.json 2>/dev/null; then
-            echo "no counter changes — nothing to commit"
-            exit 0
-          fi
-          git config user.name "dekimu-bot"
-          git config user.email "ops@dekimu.com"
-          git add .github/state/monitor.json
-          git commit -m "monitor: refresh issuer counters ($(date -u +%Y-%m-%d))"
-          git push origin main
+      - name: Save counter state
+        if: always()
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .github/state/monitor.json
+          key: monitor-state-${{ github.run_id }}-${{ github.run_attempt }}
 
       # The counter keeps climbing past the threshold, so every day after the
       # first proposal re-proposed the same revocation on a new date-stamped
@@ -85,9 +103,25 @@ jobs:
           git config user.name "dekimu-bot"
           git config user.email "ops@dekimu.com"
           git checkout -b "$BRANCH"
-          git add chain/ .github/state/monitor.json
+          git add chain/
           PR_TITLE="revocation: ${ISS} — ${COUNT} consecutive key-doc failures"
           PR_BODY="Automated proposal from daily-monitor cron. Domain ${DOMAIN} failed ${COUNT} consecutive daily probes of /.well-known/dekimu-keys.json. Per master plan section 2.5 + Q6, the monitor wrote the next-version chain file with revoked_at populated and sig: null. Merging revokes nothing: the revocation takes effect only when the founder dispatches monthly-republish.yml with -f proposal_sha256=<sha256 of the committed file>. The cron never signs a proposal."
           git commit -m "$PR_TITLE" -m "$PR_BODY" -m "regression check: grep -n revoked_at chain/${FILE}"
           git push origin "$BRANCH"
           gh pr create --draft --base main --head "$BRANCH" --title "$PR_TITLE" --body "$PR_BODY"
+
+      # Failure path (audit F-1/F-12): a red scheduled run used to be silent.
+      # Open ONE issue per failing stretch (deduped by title); a GitHub issue
+      # notifies the owner without a new email stream or a new secret.
+      - name: Open failure issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          TITLE="Daily issuer monitor is failing"
+          if [ "$(gh issue list --state open --search "\"$TITLE\" in:title" --json number --jq length)" = "0" ]; then
+            gh issue create --title "$TITLE" --body "The scheduled issuer monitor run failed: ${RUN_URL}. Until it is green the trusted-issuer reachability counters and revocation proposals are not running. Close this issue once a run is green."
+          else
+            echo "::notice::failure issue already open"
+          fi
