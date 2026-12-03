@@ -43,6 +43,9 @@ concurrency:
 jobs:
   republish:
     runs-on: ubuntu-latest
+    # main-only environment (audit C-15). Until SIGNING_KEY_BASE64 exists as an environment
+    # secret, the job falls back to the repo-level secret, so this line lands safely first.
+    environment: signing
     permissions:
       contents: write
       pull-requests: write

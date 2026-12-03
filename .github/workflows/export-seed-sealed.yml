@@ -1,0 +1,65 @@
+name: export signing seed (sealed, one-shot)
+
+# One-shot escrow export (audit 2026-12-03 C-15, founder step F3). Genesis was no-escrow,
+# so GitHub holds the only copy of SIGNING_KEY_BASE64. This seals it to a one-time X25519
+# recipient the founder generated locally (`node scripts/seal-open.mjs keygen`) and uploads
+# ONLY the ciphertext, as a 1-day artifact. The seed is never printed: seal-seed.mjs refuses
+# unless the seed's public key equals chain/head.json publisher_key.
+#
+# Runs in the `signing` environment (deployment branch policy: main only). Delete this
+# workflow and the artifact once the seed is sealed into the box vault and moved into the
+# environment.
+
+on:
+  workflow_dispatch:
+    inputs:
+      recipient:
+        description: "One-time X25519 recipient, base64url (output of seal-open.mjs keygen)"
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: export-seed
+  cancel-in-progress: false
+
+jobs:
+  export:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: signing
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: One-shot guard (refuse if this workflow ever succeeded)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          n=$(gh api "repos/${REPO}/actions/workflows/export-seed-sealed.yml/runs?status=success&per_page=1" --jq .total_count)
+          if [ "$n" != "0" ]; then
+            echo "::error::export-seed-sealed already succeeded ${n} time(s); it is one-shot. Delete this workflow."
+            exit 1
+          fi
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+      - name: Self-test the sealer (throwaway seed)
+        run: node scripts/test-seal-seed.mjs
+      - name: Seal the seed to the one-time recipient
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          RECIPIENT: ${{ inputs.recipient }}
+          OUT: sealed-seed.json
+        run: node scripts/seal-seed.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sealed-seed
+          path: sealed-seed.json
+          retention-days: 1
+          if-no-files-found: error
