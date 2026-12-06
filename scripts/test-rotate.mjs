@@ -29,7 +29,7 @@ const quiet =
       process.stdout.write = w;
     }
   };
-const go = quiet(rotate);
+const go = quiet((o) => rotate({ sameDeviceOk: true, ...o }));
 
 function signedHead(version = 4, seed = crypto.randomBytes(32).toString("base64")) {
   const key = signerFromSeedB64(seed);
@@ -54,6 +54,7 @@ const cfg = JSON.parse(process.env.FAKE_CFG || "{}");
 fs.appendFileSync(cfg.calls, "age " + a.join(" ") + "\\n");
 if (a[0] === "--version") process.exit(0);
 const out = a[a.indexOf("-o") + 1];
+if (out === "/dev/null") { fs.readFileSync(0); if (cfg.dryFails) { process.stderr.write("plugin not found"); process.exit(1); } process.exit(0); }
 const input = fs.readFileSync(0, "utf8");
 fs.writeFileSync(cfg.ageStdin, input);
 if (cfg.agePartialThenFail) { fs.writeFileSync(out, "partial"); process.stderr.write("boom"); process.exit(1); }
@@ -215,7 +216,7 @@ await t("environment problems refuse in preflight with nothing sealed: 404, not 
     const s = sandbox(cfg);
     await assert.rejects(go({ ...s, now: NOW }), re);
     assert.ok(!existsSync(s.escrowPath));
-    assert.ok(!callsOf(s).includes("age -R"));
+    assert.ok(!callsOf(s).includes(`-o ${s.escrowPath}`), "nothing was sealed");
   }
 });
 
@@ -263,7 +264,7 @@ await t("recipients: one key, a malformed line, comments only, a missing file ar
   for (const [text, re] of cases) {
     const s = sandbox({}, { recipients: text });
     await assert.rejects(go({ ...s, now: NOW }), re);
-    assert.ok(!callsOf(s).includes("age -R"));
+    assert.ok(!callsOf(s).includes(`-o ${s.escrowPath}`), "nothing was sealed");
   }
   const s = sandbox();
   await assert.rejects(go({ ...s, recipientsPath: path.join(s.dir, "missing.txt"), now: NOW }), /recipients file missing/);
@@ -294,11 +295,44 @@ await t("--check runs the whole preflight and changes nothing", async () => {
   const s = sandbox();
   const out = await go({ ...s, checkOnly: true, now: NOW });
   assert.equal(out.checked, true);
-  assert.ok(!callsOf(s).includes("age -R") && !callsOf(s).includes("gh secret set"));
+  assert.ok(!callsOf(s).includes(`-o ${s.escrowPath}`) && !callsOf(s).includes("gh secret set"));
   assert.ok(!existsSync(s.escrowPath));
   assert.equal(chainFiles(s).length, 2);
   const bad = sandbox({ envHas: true });
   await assert.rejects(go({ ...bad, checkOnly: true, now: NOW }), /already exists/);
+});
+
+await t("preflight runs a dry-run encrypt: a failing age plugin is caught by --check, nothing minted", async () => {
+  const s = sandbox({ dryFails: true });
+  await assert.rejects(go({ ...s, checkOnly: true, now: NOW }), /dry-run encrypt/);
+  assert.ok(!existsSync(s.escrowPath));
+});
+
+await t("a second copy on the same disk is refused unless the test hook allows it", async () => {
+  const s = sandbox();
+  await assert.rejects(rotate({ ...s, now: NOW }), /same disk/);
+  noRemoteWrite(s);
+});
+
+await t("recipient lines are end-anchored: trailing garbage after an age key is not a recipient", () => {
+  assert.equal(parseRecipients("age1abcdefghijklmnop garbage\nage1abcdefghijklmnopq\n").ok, false);
+});
+
+await t("the pending-file recovery command is printed BEFORE the secret is set, and in the not-confirmed error", async () => {
+  const s = sandbox({ listHides: true });
+  const lines = [];
+  const w = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (c) => (lines.push(String(c)), true);
+  let msg = "";
+  try {
+    await rotate({ ...s, sameDeviceOk: true, now: NOW });
+  } catch (e) {
+    msg = e.message;
+  } finally {
+    process.stdout.write = w;
+  }
+  assert.ok(lines.join("").includes("finish by hand with: mv"));
+  assert.match(msg, /finish with: mv/);
 });
 
 await t("buildRotated refuses the old key as the new key", () => {

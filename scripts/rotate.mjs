@@ -50,7 +50,7 @@ export const CHAIN_REPO = "dekimuhq/anchors-trusted-issuers-chain";
 const ENV_NAME = "signing";
 const SECRET_NAME = "SIGNING_KEY_BASE64";
 const AGE_MAGIC = "age-encryption.org/v1";
-const RECIPIENT_RE = /^(age1[0-9a-z-]{10,}|ssh-(ed25519|rsa) \S+)/;
+const RECIPIENT_RE = /^(age1[0-9a-z-]{10,}|ssh-(ed25519|rsa) \S+( .*)?)$/;
 const MIN_RECIPIENTS = 2;
 const log = (m) => process.stdout.write(`[rotate] ${m}\n`);
 
@@ -111,6 +111,7 @@ export async function rotate({
   force = false,
   checkOnly = false, // preflight only: touches nothing, mints nothing
   copyFile = copyFileSync, // injectable so a test can corrupt the copy
+  sameDeviceOk = false, // tests only: a second copy on the same disk protects nothing
   now = new Date(),
   ageBin = process.env.ROTATE_TEST === "1" && process.env.ROTATE_AGE_BIN ? process.env.ROTATE_AGE_BIN : "age",
   ghBin = process.env.ROTATE_TEST === "1" && process.env.ROTATE_GH_BIN ? process.env.ROTATE_GH_BIN : "gh",
@@ -127,12 +128,16 @@ export async function rotate({
   if (existsSync(escrowPath) || existsSync(pubPath)) fail(`escrow already exists (${escrowPath}), refusing to overwrite a sealed seed; move it aside first`);
   if (!existsSync(path.dirname(escrowPath))) fail(`escrow directory missing: ${path.dirname(escrowPath)}`);
   if (!copyTo || !existsSync(copyTo) || !statSync(copyTo).isDirectory()) fail(`--copy-to must be an existing directory (a second place for the sealed file): ${copyTo}`);
+  if (!sameDeviceOk && statSync(copyTo).dev === statSync(path.dirname(escrowPath)).dev) fail(`--copy-to (${copyTo}) is on the same disk as the escrow: a second copy there protects nothing`);
   const copyEscrow = path.join(copyTo, path.basename(escrowPath));
   if (existsSync(copyEscrow)) fail(`${copyEscrow} already exists, refusing`);
   if (!recipientsPath || !existsSync(recipientsPath)) fail(`recipients file missing: ${recipientsPath}`);
   const rec = parseRecipients(readFileSync(recipientsPath, "utf8"));
   if (!rec.ok) fail(`recipients file ${recipientsPath}: ${rec.reason}`);
   if (!run(ageBin, ["--version"]).ok) fail("`age` is not runnable");
+  // Proves every recipient line encrypts here (plugin on PATH, keys well-formed) before anything is minted.
+  const dry = run(ageBin, ["-R", recipientsPath, "-o", "/dev/null"], "preflight\n");
+  if (!dry.ok) fail(`a dry-run encrypt to ${recipientsPath} failed (is a recipient plugin such as age-plugin-fido2-hmac missing from PATH?): ${dry.err}`);
   if (!run(ghBin, ["auth", "status"]).ok) fail("`gh` is not authenticated");
   const env = run(ghBin, ["api", `repos/${CHAIN_REPO}/environments/${ENV_NAME}`]);
   if (!env.ok) fail(`environment ${ENV_NAME} not readable: ${env.err}`);
@@ -206,6 +211,9 @@ export async function rotate({
     fail(`could not stage the chain files (${e.message}); nothing remote changed. The seed is SAFE in ${escrowPath}; move it aside and re-run.`);
   }
 
+  const finish = `mv "${docPath}.pending" "${docPath}" && mv "${headPath}.pending" "${headPath}"`;
+  log(`if this run is interrupted after the secret is set, finish by hand with: ${finish}`);
+
   // ---- 4. the irreversible step, read back ----
   const set = run(ghBin, ["secret", "set", SECRET_NAME, "--env", ENV_NAME, "-R", CHAIN_REPO], seedB64);
   if (!set.ok) fail(`gh secret set failed (${set.err}). The seed is SAFE in ${escrowPath}; staged files are *.pending in chain/ (delete them and re-run).`);
@@ -216,8 +224,8 @@ export async function rotate({
   } catch {
     row = undefined;
   }
-  if (!listed.ok || !row || Date.parse(row.updatedAt) < startedMs - 60_000) {
-    fail(`${SECRET_NAME} not confirmed in the ${ENV_NAME} environment after set. The seed is SAFE in ${escrowPath}; do NOT re-run, tell Claude.`);
+  if (!listed.ok || !row || Date.parse(row.updatedAt) < startedMs - 300_000) {
+    fail(`${SECRET_NAME} not confirmed in the ${ENV_NAME} environment after set. The seed is SAFE in ${escrowPath}; do NOT re-run, tell Claude. If the secret did change, finish with: ${finish}`);
   }
   log(`${SECRET_NAME} set in the ${ENV_NAME} environment and read back (updated ${row.updatedAt})`);
 
@@ -226,7 +234,7 @@ export async function rotate({
     renameSync(`${docPath}.pending`, docPath);
     renameSync(`${headPath}.pending`, headPath);
   } catch (e) {
-    fail(`the secret is set but a rename failed (${e.message}). Finish by hand: mv "${docPath}.pending" "${docPath}" && mv "${headPath}.pending" "${headPath}"`);
+    fail(`the secret is set but a rename failed (${e.message}). Finish by hand: ${finish}`);
   }
   log(`wrote chain/${file} and chain/head.json (version ${doc.version}, linked to v${head.version})`);
   return { doc, file, publisherKey: doc.publisher_key };
