@@ -1,21 +1,35 @@
 #!/usr/bin/env node
-// Self-test for scripts/rotate.mjs. Fake `age` and `gh` binaries record every call, so each case
-// can assert what was (and was NOT) touched. Never uses a real seed or the real repo.
+// Self-test for scripts/rotate.mjs. Fake `age` and `gh` binaries (node scripts) record every call and
+// the stdin each one received, so each case can assert what was, and was NOT, touched. Never uses a
+// real seed, the real repo or the real age.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { rotate, buildRotated } from "./rotate.mjs";
+import { rotate, buildRotated, parseRecipients } from "./rotate.mjs";
 import { base64UrlEncode, sha256OfCanonical, sigValid, signerFromSeedB64, publisherKeyOf, fileNameFor } from "./republish.mjs";
 import { canonicalize } from "./lib/canonical.mjs";
 
+process.env.ROTATE_TEST = "1";
 let n = 0;
 const t = async (name, fn) => {
   await fn();
   n++;
   console.log(`ok - ${name}`);
 };
+const quiet =
+  (fn) =>
+  async (...a) => {
+    const w = process.stdout.write.bind(process.stdout);
+    process.stdout.write = () => true;
+    try {
+      return await fn(...a);
+    } finally {
+      process.stdout.write = w;
+    }
+  };
+const go = quiet(rotate);
 
 function signedHead(version = 4, seed = crypto.randomBytes(32).toString("base64")) {
   const key = signerFromSeedB64(seed);
@@ -33,127 +47,258 @@ function signedHead(version = 4, seed = crypto.randomBytes(32).toString("base64"
   return { ...unsigned, sig: base64UrlEncode(crypto.sign(null, Buffer.from(canonicalize(unsigned)), key)) };
 }
 
-/** A sandbox: chain dir with a signed head, fake age/gh, recipients file, escrow dir. */
-function sandbox({ ghEnvPolicy = "main", ageFails = false, ageWritesGarbage = false, ghSetFails = false, ghListHides = false } = {}) {
+const AGE_FAKE = `#!/usr/bin/env node
+const fs = require("node:fs");
+const a = process.argv.slice(2);
+const cfg = JSON.parse(process.env.FAKE_CFG || "{}");
+fs.appendFileSync(cfg.calls, "age " + a.join(" ") + "\\n");
+if (a[0] === "--version") process.exit(0);
+const out = a[a.indexOf("-o") + 1];
+const input = fs.readFileSync(0, "utf8");
+fs.writeFileSync(cfg.ageStdin, input);
+if (cfg.agePartialThenFail) { fs.writeFileSync(out, "partial"); process.stderr.write("boom"); process.exit(1); }
+if (cfg.ageFails) { process.stderr.write("boom"); process.exit(1); }
+if (cfg.ageGarbage) { fs.writeFileSync(out, "not an age file"); process.exit(0); }
+fs.writeFileSync(out, "age-encryption.org/v1\\n" + "x".repeat(200));
+`;
+const GH_FAKE = `#!/usr/bin/env node
+const fs = require("node:fs");
+const a = process.argv.slice(2);
+const j = a.join(" ");
+const cfg = JSON.parse(process.env.FAKE_CFG || "{}");
+fs.appendFileSync(cfg.calls, "gh " + j + "\\n");
+const out = (s) => { process.stdout.write(s); process.exit(0); };
+if (j.startsWith("auth status")) process.exit(cfg.ghUnauth ? 1 : 0);
+if (j.includes("deployment-branch-policies")) out(cfg.branches ?? "main");
+if (j.startsWith("api repos/") && j.includes("/environments/signing")) {
+  if (cfg.env404) { process.stderr.write("HTTP 404"); process.exit(1); }
+  out(JSON.stringify({ deployment_branch_policy: { custom_branch_policies: cfg.customBranches ?? true, protected_branches: false } }));
+}
+if (j.startsWith("secret set")) {
+  fs.writeFileSync(cfg.ghStdin, fs.readFileSync(0, "utf8"));
+  if (cfg.setFails) { process.stderr.write("denied"); process.exit(1); }
+  fs.writeFileSync(cfg.setMarker, "1");
+  process.exit(0);
+}
+if (j.startsWith("secret list")) {
+  const isEnv = j.includes("--env signing");
+  const rows = [];
+  if (isEnv ? cfg.envHas : cfg.repoHas) rows.push({ name: "SIGNING_KEY_BASE64", updatedAt: "2026-07-17T00:00:00Z" });
+  if (isEnv && fs.existsSync(cfg.setMarker) && !cfg.listHides) rows.push({ name: "SIGNING_KEY_BASE64", updatedAt: cfg.staleUpdated ? "2026-07-17T00:00:00Z" : new Date().toISOString() });
+  out(JSON.stringify(rows));
+}
+process.exit(0);
+`;
+
+/** A sandbox: chain dir with a signed head, fake age/gh, recipients, escrow + copy dirs. */
+function sandbox(cfgIn = {}, { recipients } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "rotate-"));
   const chainDir = path.join(dir, "chain");
   mkdirSync(chainDir);
   const head = signedHead();
   writeFileSync(path.join(chainDir, fileNameFor(head)), JSON.stringify(head, null, 2) + "\n");
   writeFileSync(path.join(chainDir, "head.json"), JSON.stringify(head, null, 2) + "\n");
-  const calls = path.join(dir, "calls.log");
   const escrowDir = path.join(dir, "escrow");
+  const copyTo = path.join(dir, "usb");
   mkdirSync(escrowDir);
+  mkdirSync(copyTo);
   const recipientsPath = path.join(dir, "recipients.txt");
-  writeFileSync(recipientsPath, "# keys\nage1fakefakefake\n");
+  writeFileSync(recipientsPath, recipients ?? "# keys\nage1fido2-hmac1qqqqqqqqqqqqqqqq\nage1hcl3sx67j06jqqqqqqqq\n");
+  const cfg = { calls: path.join(dir, "calls.log"), ageStdin: path.join(dir, "age.stdin"), ghStdin: path.join(dir, "gh.stdin"), setMarker: path.join(dir, "set.marker"), ...cfgIn };
+  process.env.FAKE_CFG = JSON.stringify(cfg);
   const age = path.join(dir, "age");
-  writeFileSync(
-    age,
-    `#!/bin/sh
-echo "age $*" >> "${calls}"
-[ "$1" = "--version" ] && exit 0
-${ageFails ? 'echo "boom" >&2; exit 1' : ""}
-out=""; while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; shift; done
-cat > /dev/null
-${ageWritesGarbage ? 'echo "not an age file" > "$out"' : `{ echo "age-encryption.org/v1"; head -c 200 /dev/zero | tr '\\0' 'x'; } > "$out"`}
-`,
-  );
   const gh = path.join(dir, "gh");
-  writeFileSync(
-    gh,
-    `#!/bin/sh
-echo "gh $*" >> "${calls}"
-case "$1 $2" in
-  "auth status") exit 0;;
-esac
-case "$*" in
-  *"deployment-branch-policies"*) echo "${ghEnvPolicy}"; exit 0;;
-  "api repos/"*"/environments/signing") echo '{"deployment_branch_policy":{"custom_branch_policies":true,"protected_branches":false}}'; exit 0;;
-  "secret set"*) cat > /dev/null; ${ghSetFails ? "exit 1" : "exit 0"};;
-  "secret list"*) ${ghListHides ? "exit 0" : 'echo "SIGNING_KEY_BASE64"; exit 0'};;
-esac
-exit 0
-`,
-  );
+  writeFileSync(age, AGE_FAKE);
+  writeFileSync(gh, GH_FAKE);
   chmodSync(age, 0o755);
   chmodSync(gh, 0o755);
-  return { dir, chainDir, head, calls, escrowPath: path.join(escrowDir, "seed.age"), recipientsPath, ageBin: age, ghBin: gh };
+  return { dir, chainDir, head, cfg, escrowPath: path.join(escrowDir, "seed.age"), copyTo, recipientsPath, ageBin: age, ghBin: gh };
 }
-const callsOf = (s) => (existsSync(s.calls) ? readFileSync(s.calls, "utf8") : "");
+const callsOf = (s) => (existsSync(s.cfg.calls) ? readFileSync(s.cfg.calls, "utf8") : "");
 const chainFiles = (s) => readdirSync(s.chainDir).sort();
 const NOW = new Date("2026-12-06T12:00:00.000Z");
+const noRemoteWrite = (s) => assert.ok(!callsOf(s).includes("gh secret set"), "must not have touched the secret");
 
-await t("happy path: sealed first, then env secret, then chain files; doc links to the old head and verifies", async () => {
+await t("happy path: sealed + copied first, then secret read back, then files renamed into place", async () => {
   const s = sandbox();
-  const out = await rotate({ ...s, now: NOW });
+  const out = await go({ ...s, now: NOW });
   assert.equal(out.doc.version, 5);
   assert.equal(out.doc.previous_sha256, sha256OfCanonical(s.head));
   assert.notEqual(out.doc.publisher_key, s.head.publisher_key);
   assert.ok(sigValid(out.doc));
   assert.equal(canonicalize(out.doc.issuers), canonicalize(s.head.issuers));
   assert.equal(readFileSync(path.join(s.chainDir, "head.json"), "utf8"), readFileSync(path.join(s.chainDir, out.file), "utf8"));
+  assert.ok(!chainFiles(s).some((f) => f.endsWith(".pending")), "no pending files left");
   const log = callsOf(s);
-  assert.ok(log.indexOf("age -R") < log.indexOf("gh secret set"), "sealing must come before the env secret");
-  assert.ok(log.indexOf("gh secret set") < log.indexOf("gh secret list"));
-  assert.ok(existsSync(s.escrowPath));
-  assert.ok(!/secret delete|rm /.test(log), "nothing is ever deleted");
+  assert.ok(log.indexOf("age -R") < log.indexOf("gh secret set"), "sealing before the secret");
+  assert.ok(log.indexOf("gh secret set") < log.lastIndexOf("gh secret list"));
+  assert.ok(existsSync(s.escrowPath) && existsSync(`${s.escrowPath}.pub`));
+  assert.ok(existsSync(path.join(s.copyTo, "seed.age")) && existsSync(path.join(s.copyTo, "seed.age.pub")));
+  assert.equal(readFileSync(`${s.escrowPath}.pub`, "utf8").trim(), out.doc.publisher_key);
+  assert.ok(!/secret delete|\brm\b/.test(log), "nothing is ever deleted");
 });
 
-await t("the seed is never in any argument or output of the calls", async () => {
+await t("the SAME seed goes to age and to gh, and it is the key the doc is signed with", async () => {
   const s = sandbox();
-  await rotate({ ...s, now: NOW });
-  // the seed is only ever stdin; args contain only paths, names and flags
-  assert.ok(!/[A-Za-z0-9+/]{43}=/.test(callsOf(s)));
+  const out = await go({ ...s, now: NOW });
+  const toAge = readFileSync(s.cfg.ageStdin, "utf8");
+  const toGh = readFileSync(s.cfg.ghStdin, "utf8");
+  assert.equal(toAge, toGh);
+  assert.equal(Buffer.from(toAge, "base64").length, 32);
+  assert.equal(publisherKeyOf(signerFromSeedB64(toAge)), out.doc.publisher_key);
 });
 
-await t("age fails -> no env secret, no chain file, no escrow file", async () => {
+await t("the seed is never in argv or in any message the script throws", async () => {
+  const s = sandbox({ setFails: true });
+  let msg = "";
+  await go({ ...s, now: NOW }).catch((e) => (msg = e.message));
+  const seed = readFileSync(s.cfg.ageStdin, "utf8");
+  assert.ok(seed.length > 20 && !callsOf(s).includes(seed) && !msg.includes(seed));
+});
+
+await t("age fails -> no secret, no staged files, no escrow", async () => {
   const s = sandbox({ ageFails: true });
-  await assert.rejects(rotate({ ...s, now: NOW }), /sealing failed/);
-  assert.ok(!callsOf(s).includes("gh secret set"));
+  await assert.rejects(go({ ...s, now: NOW }), /sealing failed/);
+  noRemoteWrite(s);
   assert.ok(!existsSync(s.escrowPath));
-  assert.deepEqual(chainFiles(s).length, 2);
-});
-
-await t("age writes a non-age file -> refused before anything remote, partial escrow removed", async () => {
-  const s = sandbox({ ageWritesGarbage: true });
-  await assert.rejects(rotate({ ...s, now: NOW }), /not a valid age file/);
-  assert.ok(!callsOf(s).includes("gh secret set"));
-  assert.ok(!existsSync(s.escrowPath));
-});
-
-await t("gh secret set fails -> escrow stays (the recovery copy), no chain file, error says the seed is safe", async () => {
-  const s = sandbox({ ghSetFails: true });
-  await assert.rejects(rotate({ ...s, now: NOW }), /seed is SAFE/);
-  assert.ok(existsSync(s.escrowPath));
   assert.equal(chainFiles(s).length, 2);
 });
 
-await t("secret not visible after set -> no chain file, escrow stays", async () => {
-  const s = sandbox({ ghListHides: true });
-  await assert.rejects(rotate({ ...s, now: NOW }), /not visible/);
-  assert.ok(existsSync(s.escrowPath));
-  assert.equal(chainFiles(s).length, 2);
-});
-
-await t("environment not main-only -> refused in preflight, nothing written or sealed", async () => {
-  const s = sandbox({ ghEnvPolicy: "main,dev" });
-  await assert.rejects(rotate({ ...s, now: NOW }), /expected exactly "main"/);
+await t("age writes a partial file and exits 1 -> the partial is removed", async () => {
+  const s = sandbox({ agePartialThenFail: true });
+  await assert.rejects(go({ ...s, now: NOW }), /sealing failed/);
   assert.ok(!existsSync(s.escrowPath));
-  assert.ok(!callsOf(s).includes("age -R"));
+  noRemoteWrite(s);
 });
 
-await t("an existing escrow file is never overwritten", async () => {
+await t("age writes a non-age file -> refused, removed, nothing remote", async () => {
+  const s = sandbox({ ageGarbage: true });
+  await assert.rejects(go({ ...s, now: NOW }), /not a valid age file/);
+  assert.ok(!existsSync(s.escrowPath) && !existsSync(`${s.escrowPath}.pub`));
+  noRemoteWrite(s);
+});
+
+await t("gh secret set fails -> escrow + copy stay, pending files staged, final files absent", async () => {
+  const s = sandbox({ setFails: true });
+  await assert.rejects(go({ ...s, now: NOW }), /SAFE in/);
+  assert.ok(existsSync(s.escrowPath) && existsSync(path.join(s.copyTo, "seed.age")));
+  assert.equal(chainFiles(s).filter((f) => f.endsWith(".pending")).length, 2);
+  assert.equal(chainFiles(s).filter((f) => !f.endsWith(".pending")).length, 2);
+});
+
+await t("secret not visible after set, or only a stale updatedAt -> refused, final files absent, escrow stays", async () => {
+  for (const cfg of [{ listHides: true }, { staleUpdated: true }]) {
+    const s = sandbox(cfg);
+    await assert.rejects(go({ ...s, now: NOW }), /not confirmed/);
+    assert.ok(existsSync(s.escrowPath));
+    assert.ok(!chainFiles(s).some((f) => f.includes(".v05.") && !f.endsWith(".pending")));
+  }
+});
+
+await t("chain dir not writable -> fails at staging, BEFORE the secret is touched", async () => {
   const s = sandbox();
+  chmodSync(s.chainDir, 0o500);
+  try {
+    await assert.rejects(go({ ...s, now: NOW }), /could not stage/);
+    noRemoteWrite(s);
+  } finally {
+    chmodSync(s.chainDir, 0o700);
+  }
+});
+
+await t("environment problems refuse in preflight with nothing sealed: 404, not main-only, custom policy off", async () => {
+  for (const [cfg, re] of [
+    [{ env404: true }, /not readable/],
+    [{ branches: "main,dev" }, /exactly "main"/],
+    [{ customBranches: false }, /not restricted/],
+  ]) {
+    const s = sandbox(cfg);
+    await assert.rejects(go({ ...s, now: NOW }), re);
+    assert.ok(!existsSync(s.escrowPath));
+    assert.ok(!callsOf(s).includes("age -R"));
+  }
+});
+
+await t("gh unauthenticated, age not runnable -> refused in preflight", async () => {
+  const s = sandbox({ ghUnauth: true });
+  await assert.rejects(go({ ...s, now: NOW }), /not authenticated/);
+  const s2 = sandbox();
+  await assert.rejects(go({ ...s2, ageBin: path.join(s2.dir, "no-such-age"), now: NOW }), /not runnable/);
+});
+
+await t("an existing SIGNING_KEY_BASE64 (environment or repo level) is never overwritten without --force", async () => {
+  for (const cfg of [{ envHas: true }, { repoHas: true }]) {
+    const s = sandbox(cfg);
+    await assert.rejects(go({ ...s, now: NOW }), /already exists/);
+    assert.ok(!existsSync(s.escrowPath));
+    noRemoteWrite(s);
+  }
+  const s = sandbox({ repoHas: true });
+  const out = await go({ ...s, force: true, now: NOW });
+  assert.equal(out.doc.version, 5);
+});
+
+await t("existing escrow, sidecar or copy are never overwritten; copy dir must exist", async () => {
+  let s = sandbox();
   writeFileSync(s.escrowPath, "precious");
-  await assert.rejects(rotate({ ...s, now: NOW }), /already exists/);
+  await assert.rejects(go({ ...s, now: NOW }), /already exists/);
   assert.equal(readFileSync(s.escrowPath, "utf8"), "precious");
+  s = sandbox();
+  writeFileSync(`${s.escrowPath}.pub`, "x");
+  await assert.rejects(go({ ...s, now: NOW }), /already exists/);
+  s = sandbox();
+  writeFileSync(path.join(s.copyTo, "seed.age"), "precious");
+  await assert.rejects(go({ ...s, now: NOW }), /already exists/);
+  s = sandbox();
+  await assert.rejects(go({ ...s, copyTo: path.join(s.dir, "nope"), now: NOW }), /--copy-to/);
+  await assert.rejects(go({ ...s, copyTo: undefined, now: NOW }), /--copy-to/);
 });
 
-await t("a head that does not verify is not carried forward", async () => {
+await t("recipients: one key, a malformed line, comments only, a missing file are refused before anything is sealed", async () => {
+  const cases = [
+    ["age1fido2-hmac1qqqqqqqqqqqqqqqq\n", /at least 2/],
+    ["age1fido2-hmac1qqqqqqqqqqqqqqqq\nREPLACE_ME_WITH_KEY\n", /not a recipient/],
+    ["# only comments\n", /at least 2/],
+  ];
+  for (const [text, re] of cases) {
+    const s = sandbox({}, { recipients: text });
+    await assert.rejects(go({ ...s, now: NOW }), re);
+    assert.ok(!callsOf(s).includes("age -R"));
+  }
   const s = sandbox();
-  const bad = { ...s.head, issuers: [] };
+  await assert.rejects(go({ ...s, recipientsPath: path.join(s.dir, "missing.txt"), now: NOW }), /recipients file missing/);
+  assert.ok(parseRecipients("age1abcdefghijklmnop\nssh-ed25519 AAAA key\n").ok);
+  assert.equal(parseRecipients("age1abcdefghijklmnop\nage1abcdefghijklmnop\n").ok, false, "duplicates count once");
+});
+
+await t("a head that does not verify is not carried forward; a clock behind the head is refused", async () => {
+  const s = sandbox();
+  const bad = { ...s.head, version: 5, issuers: [] };
   writeFileSync(path.join(s.chainDir, fileNameFor(bad)), JSON.stringify(bad));
-  await assert.rejects(rotate({ ...s, now: NOW }), /not validly signed/);
+  await assert.rejects(go({ ...s, now: NOW }), /not validly signed/);
+  const s2 = sandbox();
+  await assert.rejects(go({ ...s2, now: new Date("2026-01-01T00:00:00Z") }), /clock is behind/);
+});
+
+await t("a corrupted second copy is refused before the secret is touched", async () => {
+  const s = sandbox();
+  const corrupt = (from, to) => {
+    copyFileSync(from, to);
+    if (!to.endsWith(".pub")) writeFileSync(to, "age-encryption.org/v1\n" + "y".repeat(200)); // looks like age, is not the same bytes
+  };
+  await assert.rejects(go({ ...s, copyFile: corrupt, now: NOW }), /not an exact copy/);
+  noRemoteWrite(s);
+});
+
+await t("--check runs the whole preflight and changes nothing", async () => {
+  const s = sandbox();
+  const out = await go({ ...s, checkOnly: true, now: NOW });
+  assert.equal(out.checked, true);
+  assert.ok(!callsOf(s).includes("age -R") && !callsOf(s).includes("gh secret set"));
+  assert.ok(!existsSync(s.escrowPath));
+  assert.equal(chainFiles(s).length, 2);
+  const bad = sandbox({ envHas: true });
+  await assert.rejects(go({ ...bad, checkOnly: true, now: NOW }), /already exists/);
 });
 
 await t("buildRotated refuses the old key as the new key", () => {
