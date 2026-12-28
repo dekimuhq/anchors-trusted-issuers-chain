@@ -1,11 +1,11 @@
 {
   "kind": "ar.trusted_issuers.v1",
-  "version": 5,
-  "issued_at": "2026-12-07T00:30:22.934Z",
-  "valid_until": "2027-01-06T00:30:22.934Z",
+  "version": 6,
+  "issued_at": "2026-12-28T11:44:15.478Z",
+  "valid_until": "2027-01-27T11:44:15.478Z",
   "publisher": "did:web:dekimu.com",
   "publisher_key": "ed25519:UnqkDPf5JqjrREQ_rGTzvtTKMg2gPiVAf7KEGwrygGU",
-  "previous_sha256": "sha256:42567a85c3e4560acb87b03b65552d0f61600814a1df02f1e9ccd27c1ad4e3e6",
+  "previous_sha256": "sha256:fd23c2c74c9621494ba2fa9dac27b89b2f3ec014052b082032efedc32f5e2e50",
   "issuers": [
     {
       "iss": "did:web:dekimu.com:autonomy",
@@ -18,5 +18,5 @@
       "notes": "Dekimu autonomy agent (GitHub Actions CI lanes) — mints ar.action.v1 receipts under kid autonomy-2026-07, pubkey ed25519:Gor-OBUqsaQ2_7dmEMXXQHPTtgdYm25kHFSnW42t5_I. Contact: hello@dekimu.com."
     }
   ],
-  "sig": "zvknOtXYVkZlwHjsUr2hvvDw1EJfdFt-LfFeu3gWBzIUlSkjqINi-OqSYfVBdDM0mjUU-8QEGFibs-rAIRmyAg"
+  "sig": "MO9mcmjGdaGMvRN2q5m_yA2BcfWzCra9jjV_Dy-s3EX6PtagUIm5CxVmlT42li_-fGEdyTruxBrBwLiQcK6ODw"
 }
