@@ -119,6 +119,49 @@ export function sigValid(doc) {
   }
 }
 
+// meta/FAMILY-CONSISTENCY.md §8.2: verifiers match `families` against claim-type nouns.
+const CLAIM_NOUNS = new Set([
+  "lineage",
+  "provenance",
+  "consent",
+  "modification",
+  "withdrawal",
+  "erasure",
+  "expiry",
+  "hold",
+  "anonymization",
+  "archive",
+  "batch",
+  "notice",
+  "breach",
+  "subject_rights",
+  "impact",
+  "delegation",
+  "transfer",
+  "purpose",
+  "evaluation",
+  "attestation",
+  "tokenization",
+  "action",
+  "quality",
+  "guard",
+  "grounding",
+  "trace",
+  "redaction",
+  "compliance",
+  "screening",
+]);
+
+/** The `families` values no verifier would match (an acronym, a typo). */
+export function badFamilies(issuers) {
+  return issuers.flatMap((r) =>
+    (Array.isArray(r.families) ? r.families : [r.families]).filter((f) => {
+      const noun = /^ar\.(\w+)\.v[1-9]\d*$/.exec(f)?.[1] ?? f;
+      return !CLAIM_NOUNS.has(noun);
+    }),
+  );
+}
+
 /**
  * Pure planner. `entries` = [{ file, doc }] sorted by version ascending.
  * Returns { action: "none"|"empty"|"renew"|"sign-proposal", base?, prev?, proposalFile?, reason }.
@@ -224,6 +267,15 @@ async function main() {
   if (!b64) {
     process.stdout.write(`::error::renewal due (${p.reason}) but SIGNING_KEY_BASE64 is not available to this run\n`);
     return 2;
+  }
+
+  // Only a changed issuer set is checked: a renewal must keep the signed head as it is.
+  if (p.action === "sign-proposal") {
+    const bad = badFamilies(p.base.issuers);
+    if (bad.length) {
+      process.stdout.write(`::error::unknown families value(s): ${bad.join(", ")} (use claim-type nouns) — signing nothing\n`);
+      return 2;
+    }
   }
 
   const next = buildNext({ base: p.base, prev: p.prev, now, privateKey: signerFromSeedB64(b64) });
