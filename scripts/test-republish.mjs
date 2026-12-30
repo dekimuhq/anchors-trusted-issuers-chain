@@ -11,7 +11,7 @@ import { mkdtempSync, mkdirSync, cpSync, writeFileSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import {
-  plan, buildNext, sigValid, sha256OfCanonical, publisherKeyOf, base64UrlEncode, loadChain, authorize, sha256Hex,
+  plan, buildNext, sigValid, sha256OfCanonical, publisherKeyOf, base64UrlEncode, loadChain, authorize, sha256Hex, badFamilies,
   VALIDITY_MS, RENEW_MARGIN_MS,
 } from "./republish.mjs";
 
@@ -37,6 +37,8 @@ const genesis = signDoc({
 });
 const e = (doc) => ({ file: `dekimu-trusted-issuers.v${String(doc.version).padStart(2, "0")}.${doc.issued_at}.json`, doc });
 
+check("families: nouns and full claim types pass", badFamilies([{ families: ["action", "ar.consent.v1"] }]).length === 0);
+check("families: acronyms and typos are named", badFamilies([{ families: ["acr", "ar.nope.v1", "ar.consent"] }]).join() === "acr,ar.nope.v1,ar.consent");
 check("genesis signature verifies", sigValid(genesis));
 check("fresh head → none", plan([e(genesis)], new Date(t0.getTime() + 5 * DAY)).action === "none");
 check("inside renewal margin → renew", plan([e(genesis)], new Date(t0.getTime() + VALIDITY_MS - RENEW_MARGIN_MS + DAY)).action === "renew");
